@@ -1,0 +1,113 @@
+var image = s2.filterBounds(ROI)
+.filterDate('2015-01-01','2024-12-31')
+.filterMetadata('CLOUDY_PIXEL_PERCENTAGE', 'less_than', 1)
+.median()
+.clip(ROI)
+
+Map.addLayer(image,imageVisParam)
+
+
+var sample = Water.merge(BuiltUp).merge(BareLand).merge(AgriculturalLand).merge(Vegetation)
+
+print(sample)
+
+var bands = ['B2','B3','B4','B5','B6','B7','B8','B11','B12']
+
+var training = image.select(bands).sampleRegions({
+  collection: sample ,
+  properties: ['Class'],
+  scale:10})
+  
+  print(training)
+  
+var dataset = training.randomColumn()
+
+var trainSet = dataset.filter(ee.Filter.lessThan('random',0.8))
+var testSet = dataset.filter(ee.Filter.greaterThanOrEquals('random',0.8))
+
+var classifier = ee.Classifier.smileRandomForest({
+  numberOfTrees: 100, 
+  seed: 42
+}).train({
+  features: trainSet,
+  classProperty: 'Class',
+  inputProperties: bands
+});
+
+
+var classified = image.select(bands).classify(classifier).clip(ROI);
+
+
+var lulcPalette = [
+  '0000FF', // Water (Blue)
+  'FF0000', // BuiltUp (Red)
+  'D2B48C', // BareLand (Tan)
+  '00FF00', // AgriculturalLand (Green)
+  '006400'  // Vegetation (Dark Green)
+];
+
+
+Map.addLayer(classified, {min: 0, max: 4, palette: lulcPalette}, 'LULC Classification');
+
+
+var testAccuracy = testSet.classify(classifier);
+var errorMatrix = testAccuracy.errorMatrix('Class', 'classification');
+print('Confusion Matrix:', errorMatrix);
+print('Overall Accuracy:', errorMatrix.accuracy());
+print('Kappa Coefficient:', errorMatrix.kappa());
+
+
+var title = ui.Label({
+  value: 'Land Use/Land Cover Classification (Random Forest)',
+  style: {fontSize: '20px', fontWeight: 'bold', margin: '10px 5px'}
+});
+
+var legend = ui.Panel({
+  style: {
+    position: 'bottom-right',
+    padding: '8px',
+    backgroundColor: 'white'
+  }
+});
+
+var legendTitle = ui.Label({
+  value: 'Legend',
+  style: {fontWeight: 'bold', margin: '0 0 4px 0'}
+});
+legend.add(legendTitle);
+
+
+var lulcClasses = ['Water', 'BuiltUp', 'BareLand', 'AgriculturalLand', 'Vegetation'];
+
+for (var i = 0; i < lulcClasses.length; i++) {
+  var colorBox = ui.Label({
+    style: {
+      backgroundColor: '#' + lulcPalette[i],
+      padding: '8px',
+      margin: '0 0 0 8px'
+    }
+  });
+  var classLabel = ui.Label({
+    value: lulcClasses[i],
+    style: {margin: '0 0 0 4px'}
+  });
+  var legendRow = ui.Panel({
+    widgets: [colorBox, classLabel],
+    layout: ui.Panel.Layout.Flow('horizontal')
+  });
+  legend.add(legendRow);
+}
+
+
+var author = ui.Label({
+  value: 'Author: Ludo Nthoiwa | Date: ' + new Date().toISOString().split('T')[0],
+  style: {fontSize: '12px', margin: '10px 5px'}
+});
+
+
+Map.add(title);
+Map.add(legend);
+Map.add(author);
+
+
+Map.centerObject(ROI, 10);
