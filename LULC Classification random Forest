@@ -1,0 +1,116 @@
+/**
+ * LULC Classification: Landsat 9
+ * Author: Ludo Nthoiwa
+ */
+
+
+var startDate = '2024-12-31';
+var endDate = '2025-12-31';
+
+// 2. Load and Preprocess Landsat 9 Collection 2 Level 2
+function applyScaleFactors(image) {
+  var opticalBands = image.select('SR_B.').multiply(0.0000275).add(-0.2);
+  return image.addBands(opticalBands, null, true);
+}
+
+var l9 = ee.ImageCollection("LANDSAT/LC09/C02/T1_L2")
+  .filterBounds(ROI)
+  .filterDate(startDate, endDate)
+  .filterMetadata('CLOUD_COVER', 'less_than', 20)
+  .map(applyScaleFactors)
+  .median()
+  .clip(ROI);
+
+// 3. Terrain Data (to help separate Built-up from Bare Soil)
+var srtm = ee.Image("USGS/SRTMGL1_003");
+var elevation = srtm.select('elevation').clip(ROI);
+var slope = ee.Terrain.slope(elevation);
+
+// 4. Feature Engineering (Indices)
+var ndvi = l9.normalizedDifference(['SR_B5', 'SR_B4']).rename('NDVI');
+var ndbi = l9.normalizedDifference(['SR_B6', 'SR_B5']).rename('NDBI');
+var savi = l9.expression(
+  '((NIR - RED) / (NIR + RED + 0.5)) * (1.5)', {
+    'NIR': l9.select('SR_B5'),
+    'RED': l9.select('SR_B4')
+}).rename('SAVI');
+
+var imageFinal = l9.addBands([ndvi, ndbi, savi, elevation, slope]);
+var bands = ['SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B6', 'SR_B7', 'NDVI', 'NDBI', 'SAVI', 'elevation', 'slope'];
+
+// 5. Map Training Data to Numeric Labels
+var classNames = ['Water', 'Built up', 'Bare Soil', 'Agricultural', 'Sparse Vegetation', 'Moderate Vegetation', 'Dense Vegetation'];
+
+var trainingDataMapped = trainingData.map(function(feat) {
+  var labelStr = feat.get('Land Use/Land Cover Classification');
+  var index = ee.List(classNames).indexOf(labelStr);
+  return feat.set('label', index);
+});
+
+// 6. Training and Testing Sets
+var training = imageFinal.select(bands).sampleRegions({
+  collection: trainingDataMapped,
+  properties: ['label'], 
+  scale: 30, // Landsat resolution
+  tileScale: 16
+});
+
+var dataset = training.randomColumn();
+var trainSet = dataset.filter(ee.Filter.lessThan('random', 0.8));
+var testSet = dataset.filter(ee.Filter.greaterThanOrEquals('random', 0.2));
+
+// 7. Random Forest Classifier
+var classifier = ee.Classifier.smileRandomForest(250).train({
+  features: trainSet,
+  classProperty: 'label', 
+  inputProperties: bands
+});
+
+var classified = imageFinal.select(bands).classify(classifier);
+
+// 8. ACCURACY PER CLASS CALCULATIONS
+var testAccuracy = testSet.classify(classifier);
+var errorMatrix = testAccuracy.errorMatrix('label', 'classification');
+
+// Get accuracies as lists for the export
+var paList = errorMatrix.producersAccuracy().project([1]).toList();
+var uaList = errorMatrix.consumersAccuracy().project([0]).toList();
+
+print('Overall Accuracy:', errorMatrix.accuracy());
+print('Kappa:', errorMatrix.kappa());
+print('Producer Accuracy (Per Class):', paList);
+print('User Accuracy (Per Class):', uaList);
+
+// 9. EXPORTS (Go to Tasks tab to run these)
+
+// Export Map
+Export.image.toDrive({
+  image: classified,
+  description: 'LULC_Landsat9_Map',
+  scale: 30,
+  region: ROI,
+  maxPixels: 1e13
+});
+
+// Export Detailed Accuracy CSV
+var accuracyReport = ee.FeatureCollection([
+  ee.Feature(null, {
+    'Overall_Accuracy': errorMatrix.accuracy(),
+    'Kappa': errorMatrix.kappa(),
+    'Producer_Accuracy_List': paList,
+    'User_Accuracy_List': uaList,
+    'Order': '0:Water, 1:BuiltUp, 2:Bare, 3:Agri, 4:SparseVeg, 5:ModVeg, 6:DenseVeg'
+  })
+]);
+
+Export.table.toDrive({
+  collection: accuracyReport,
+  description: 'LULC_Accuracy_Detailed',
+  fileFormat: 'CSV'
+});
+
+// 10. Visualization
+var lulcPalette = ['0000FF', 'FF0000', '8B4513', 'FFFF00', '90EE90', '228B22', '006400'];
+Map.addLayer(imageFinal, {bands: ['SR_B4', 'SR_B3', 'SR_B2'], min: 0, max: 0.3}, 'Landsat 9 RGB');
+Map.addLayer(classified, {min: 0, max: 6, palette: lulcPalette}, 'Classification');
+Map.centerObject(ROI, 12);
