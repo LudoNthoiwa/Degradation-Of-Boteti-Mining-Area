@@ -1,0 +1,156 @@
+// ==============================================================================
+// 1. TIMELINE SETTINGS
+// ==============================================================================
+var startDate = '2019-12-31';
+var endDate = '2020-12-31';
+
+// ==============================================================================
+// 2. LOAD AND PREPROCESS SENTINEL-2 SURFACE REFLECTANCE
+// ==============================================================================
+function maskS2clouds(image) {
+  var qa = image.select('QA60');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+      .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  return image.updateMask(mask).divide(10000); // Scale to 0-1
+}
+
+var s2 = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+  .filterBounds(ROI)
+  .filterDate(startDate, endDate)
+  .filterMetadata('CLOUDY_PIXEL_PERCENTAGE', 'less_than', 20)
+  .map(maskS2clouds)
+  .median()
+  .clip(ROI);
+
+// ==============================================================================
+// 3. TERRAIN DATA (Helps separate classes by elevation/slope)
+// ==============================================================================
+var srtm = ee.Image("USGS/SRTMGL1_003");
+var elevation = srtm.select('elevation').clip(ROI);
+var slope = ee.Terrain.slope(elevation);
+
+// ==============================================================================
+// 4. FEATURE ENGINEERING (Spectral Indices)
+// ==============================================================================
+var ndvi = s2.normalizedDifference(['B8', 'B4']).rename('NDVI');
+var ndbi = s2.normalizedDifference(['B11', 'B8']).rename('NDBI');
+var savi = s2.expression(
+  '((NIR - RED) / (NIR + RED + 0.5)) * (1.5)', {
+    'NIR': s2.select('B8'),
+    'RED': s2.select('B4')
+}).rename('SAVI');
+
+var imageFinal = s2.addBands([ndvi, ndbi, savi, elevation, slope]);
+
+// Sentinel-2 Bands (10m and 20m bands used for classification)
+var bands = ['B2', 'B3', 'B4', 'B8', 'B11', 'B12', 'NDVI', 'NDBI', 'SAVI', 'elevation', 'slope'];
+
+// ==============================================================================
+// 5. TRAINING DATA MAPPING
+// ==============================================================================
+var classNames = ['Water', 'Built up', 'Bare Soil', 'Agricultural', 'Sparse Vegetation', 'Moderate Vegetation', 'Dense Vegetation'];
+
+var trainingDataMapped = trainingData.map(function(feat) {
+  var labelStr = feat.get('Land Use/Land Cover Classification');
+  var index = ee.List(classNames).indexOf(labelStr);
+  return feat.set('label', index);
+});
+
+// Sampling with geometry tracing enabled
+var training = imageFinal.select(bands).sampleRegions({
+  collection: trainingDataMapped,
+  properties: ['label'], 
+  scale: 10,
+  tileScale: 16,
+  geometries: true 
+});
+
+var dataset = training.randomColumn();
+var trainSet = dataset.filter(ee.Filter.lessThan('random', 0.8));
+var testSet = dataset.filter(ee.Filter.greaterThanOrEquals('random', 0.2));
+
+// ==============================================================================
+// 6. GRADIENT TREE BOOSTING (XGBOOST FOR GEE) & PAN MASK FIX
+// ==============================================================================
+// FIXED METHOD STRING: ee.Classifier.smileGradientTreeBoost
+var classifier = ee.Classifier.smileGradientTreeBoost(150, 0.2).train({
+  features: trainSet,
+  classProperty: 'label', 
+  inputProperties: bands
+});
+
+// Run the machine classification
+var classifiedRaw = imageFinal.select(bands).classify(classifier).rename('classification');
+
+// Create spatial mask over drawn 'panROI' polygon
+var panMask = ee.Image.constant(0).byte().paint(panROI, 1);
+
+// Correct the map: Where inside pan and labeled Built Up (1), overwrite to Bare Soil (2)
+var classified = classifiedRaw.where(
+  panMask.eq(1).and(classifiedRaw.eq(1)), 
+  2
+).rename('classification');
+
+// ==============================================================================
+// 7. PER-CLASS ACCURACY CALCULATIONS (CLEAN SPATIAL SAMPLING)
+// ==============================================================================
+// Sample the final corrected map directly using the localized test coordinates
+var testAccuracy = classified.sampleRegions({
+  collection: testSet,
+  properties: ['label'],
+  scale: 10,
+  tileScale: 16
+});
+
+var errorMatrix = testAccuracy.errorMatrix('label', 'classification');
+var pa = errorMatrix.producersAccuracy();
+var ua = errorMatrix.consumersAccuracy();
+
+print('--- GRADIENT TREE BOOST FINAL VALIDATED METRICS ---');
+print('Overall Accuracy:', errorMatrix.accuracy());
+print('Kappa:', errorMatrix.kappa());
+
+// ==============================================================================
+// 8. EXPORTS (Go to Tasks tab to start)
+// ==============================================================================
+Export.image.toDrive({
+  image: classified,
+  description: 'LULC_Sentinel2_XGBoost_Classification_2020_Corrected',
+  scale: 10,
+  region: ROI,
+  maxPixels: 1e13
+});
+
+var classAccuracyList = classNames.map(function(name, index) {
+  return ee.Feature(null, {
+    'Land_Use_Group': name,
+    'Producer_Accuracy': pa.get([index, 0]),
+    'User_Accuracy': ua.get([0, index])
+  });
+});
+
+var accuracyReport = ee.FeatureCollection(classAccuracyList)
+  .merge(ee.FeatureCollection([
+    ee.Feature(null, {
+      'Land_Use_Group': '--- SUMMARY ---',
+      'Overall_Accuracy': errorMatrix.accuracy(),
+      'Kappa_Coefficient': errorMatrix.kappa()
+    })
+  ]));
+
+Export.table.toDrive({
+  collection: accuracyReport,
+  description: 'LULC_S2_XGBoost_Group_Accuracy_Report_Corrected_2020',
+  fileFormat: 'CSV'
+});
+
+// ==============================================================================
+// 9. UI AND VISUALIZATION
+// ==============================================================================
+var lulcPalette = ['0000FF', 'FF0000', '8B4513', 'FFFF00', '90EE90', '228B22', '006400'];
+Map.addLayer(imageFinal, {bands: ['B4', 'B3', 'B2'], min: 0, max: 0.3}, 'Sentinel-2 RGB');
+Map.addLayer(classifiedRaw, {min: 0, max: 6, palette: lulcPalette}, 'Original LULC (With Error)', false);
+Map.addLayer(classified, {min: 0, max: 6, palette: lulcPalette}, 'Corrected LULC (Pan Fixed)');
+Map.centerObject(ROI, 12);
