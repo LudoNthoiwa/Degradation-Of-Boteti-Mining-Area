@@ -1,0 +1,78 @@
+// Define mining area (draw or import shapefile)
+
+// Load Sentinel-2 data (cloud-masked)
+var s2Col = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(miningArea)
+  .filterDate('2015-01-01', '2025-12-31') // Adjusted date range
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 10));
+
+// Function to calculate NDVI and SAVI
+function addIndices(image) {
+  // NDVI
+  var ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  
+  // SAVI (L = 0.5 for moderate vegetation)
+  var nir = image.select('B8');
+  var red = image.select('B4');
+  var L = 0.5;
+  var savi = nir.subtract(red)
+               .divide(nir.add(red).add(L))
+               .multiply(1 + L)
+               .rename('SAVI');
+  
+  return image.addBands(ndvi).addBands(savi);
+}
+
+// Apply to the collection
+var indexCol = s2Col.map(addIndices);
+
+// Get a recent composite for visualization
+var recentImage = indexCol.sort('system:time_start', false).first();
+
+// Display NDVI and SAVI
+Map.centerObject(miningArea, 10);
+Map.addLayer(recentImage.select('NDVI'), {min: -0.2, max: 0.8, palette: ['red', 'yellow', 'green']}, 'NDVI');
+Map.addLayer(recentImage.select('SAVI'), {min: -0.2, max: 0.8, palette: ['red', 'yellow', 'green']}, 'SAVI');
+
+function extractMeanValues(imageCollection, region) {
+    var meanNDVI = imageCollection.select('NDVI').mean().reduceRegion({
+        reducer: ee.Reducer.mean(),
+        geometry: region,
+        scale: 30,
+        maxPixels: 1e13
+    });
+    
+    var meanSAVI = imageCollection.select('SAVI').mean().reduceRegion({
+        reducer: ee.Reducer.mean(),
+        geometry: region,
+        scale: 30,
+        maxPixels: 1e13
+    });
+    
+    return {
+        'meanNDVI': meanNDVI.get('NDVI'),
+        'meanSAVI': meanSAVI.get('SAVI')
+    };
+}
+
+// Create a feature collection for each year
+var years = ee.List.sequence(2015, 2025);
+var meanValuesCollection = years.map(function(year) {
+    var yearlyCollection = indexCol.filter(ee.Filter.calendarRange(year, year, 'year'));
+    var meanValues = extractMeanValues(yearlyCollection, miningArea);
+    return ee.Feature(null, {
+        'Year': year,
+        'meanNDVI': meanValues.meanNDVI,
+        'meanSAVI': meanValues.meanSAVI
+    });
+});
+
+// Convert to FeatureCollection
+var featureCollection = ee.FeatureCollection(meanValuesCollection);
+
+// Export NDVI and SAVI to CSV
+Export.table.toDrive({
+    collection: featureCollection,
+    description: 'Mean_NDVI_SAVI',
+    fileFormat: 'CSV'
+});
